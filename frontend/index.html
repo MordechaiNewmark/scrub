@@ -56,6 +56,7 @@ function App(){
   const [err,setErr]=useState("");
   const [busy,setBusy]=useState(false);
   const [savedPath,setSavedPath]=useState("");
+  const [unresolved,setUnresolved]=useState(0);
   // Map of type -> bool. Default (missing key) = group is collapsed; user
   // expands a group by clicking its header.
   const [openGroups,setOpenGroups]=useState({});
@@ -93,7 +94,7 @@ function App(){
         throw new Error(j.detail||`Server error (${res.status})`);
       }
       const j=await res.json();
-      setData(j); setOverrides({}); setGlobalPolicy("fake"); setSavedPath(""); setOpenGroups({}); setStage("review");
+      setData(j); setOverrides({}); setGlobalPolicy("fake"); setSavedPath(""); setUnresolved(0); setOpenGroups({}); setStage("review");
       refreshOutputs();
     }catch(e){
       setErr(e.message||"Could not reach the local server. Is it running?");
@@ -114,6 +115,7 @@ function App(){
       const m=cd.match(/filename="?([^"]+)"?/);
       const name=m?m[1]:"scrubbed";
       setSavedPath(res.headers.get("X-Scrub-Saved-Path")||"");
+      setUnresolved(parseInt(res.headers.get("X-Scrub-Unresolved")||"0",10)||0);
       const url=URL.createObjectURL(blob);
       const a=document.createElement("a");a.href=url;a.download=name;a.click();
       URL.revokeObjectURL(url);
@@ -262,6 +264,13 @@ function App(){
           </button>
           {savedPath&&<div className="mono" style={{flexShrink:0,fontSize:11,color:"var(--muted)",
             marginBottom:18,wordBreak:"break-all"}}>also saved to {savedPath}</div>}
+          {unresolved>0&&<div style={{flexShrink:0,fontSize:12.5,fontWeight:600,color:"#7a1f1f",
+            background:"#fdecec",border:"1px solid #e8b4b4",borderRadius:7,padding:"10px 12px",
+            marginBottom:18}}>
+            ⚠ {unresolved} detected item{unresolved>1?"s":""} could not be located in the PDF
+            layout and {unresolved>1?"were":"was"} NOT redacted. Review the downloaded file
+            carefully before sharing it.
+          </div>}
 
           <div style={{flexShrink:0}}><Label>Do this to everything</Label></div>
           <div style={{display:"flex",border:"1px solid var(--line)",borderRadius:7,overflow:"hidden",marginBottom:8,flexShrink:0}}>

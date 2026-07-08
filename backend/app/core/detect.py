@@ -12,6 +12,7 @@ native document (docx run / pdf text instance).
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, asdict
 from functools import lru_cache
 from typing import List
@@ -223,7 +224,8 @@ def detect(text: str) -> List[Finding]:
             )
         )
 
-    return _resolve_overlaps(findings)
+    resolved = _resolve_overlaps(findings)
+    return _sweep_known_values(text, resolved)
 
 
 def _resolve_overlaps(findings: List[Finding]) -> List[Finding]:
@@ -236,3 +238,63 @@ def _resolve_overlaps(findings: List[Finding]) -> List[Finding]:
             resolved.append(f)
             last_end = f.end
     return resolved
+
+
+# Values shorter than this are too noisy to sweep for ("Al", "MD", "22").
+_MIN_SWEEP_LEN = 3
+
+
+def _sweep_known_values(text: str, findings: List[Finding]) -> List[Finding]:
+    """
+    Final sweep: every value the analyzer flagged anywhere is sensitive
+    *everywhere*, so re-scan the full text for case-insensitive repeats the
+    NER/regex pass missed (names especially — spaCy's confidence depends on
+    surrounding context, so the same name can be caught in one sentence and
+    missed in the next). Swept occurrences become ordinary findings and flow
+    through clustering, which matches on text within type and assigns them
+    the same fake value as the original.
+    """
+    # One representative finding per unique value, highest score winning,
+    # so swept occurrences inherit the most confident type/label. Keys are
+    # whitespace-collapsed so "John Smith" and a line-wrapped "John\nSmith"
+    # count as the same value.
+    reps: dict[str, Finding] = {}
+    for f in findings:
+        key = re.sub(r"\s+", " ", f.text.strip()).lower()
+        if len(key) < _MIN_SWEEP_LEN:
+            continue
+        if key not in reps or f.score > reps[key].score:
+            reps[key] = f
+
+    covered = [(f.start, f.end) for f in findings]
+    candidates: List[Finding] = []
+    for key, rep in reps.items():
+        # Lookarounds instead of \b: values can start/end with non-word
+        # chars (case numbers, dotted SSNs), where \b inverts its meaning.
+        # Tokens are joined with \s+ so any whitespace variation between
+        # words (double spaces, line wraps) still matches.
+        body = r"\s+".join(re.escape(tok) for tok in key.split(" "))
+        pattern = re.compile(r"(?<!\w)" + body + r"(?!\w)", re.IGNORECASE)
+        for m in pattern.finditer(text):
+            # Skip matches already inside a finding; a match merely
+            # *overlapping* one stays — if it's longer it should win.
+            if any(m.start() >= s and m.end() <= e for s, e in covered):
+                continue
+            candidates.append(
+                Finding(
+                    type=rep.type,
+                    label=rep.label,
+                    color=rep.color,
+                    start=m.start(),
+                    end=m.end(),
+                    text=text[m.start():m.end()],
+                    score=rep.score,
+                )
+            )
+
+    if not candidates:
+        return findings
+    # Re-resolve so the longest span wins when a swept match overlaps a
+    # shorter original (e.g. swept "John Smith" over a bare "Smith") or
+    # when two swept values overlap each other.
+    return _resolve_overlaps(findings + candidates)

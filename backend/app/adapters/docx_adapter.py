@@ -16,6 +16,11 @@ To edit without destroying formatting we must:
 
 Edits that span multiple runs are handled by writing the full replacement into
 the first overlapped run and clearing the remainder of the overlap in the others.
+
+Coverage: body paragraphs, tables, and section headers/footers are extracted
+and redacted; identity core properties (author, last_modified_by, comments)
+are blanked on output. NOT covered (python-docx has no API for them):
+footnotes, comments, text boxes/shapes, and tracked-changes history.
 """
 from __future__ import annotations
 
@@ -26,18 +31,36 @@ from docx import Document
 
 
 def _iter_runs(doc):
-    """Yield every run in body paragraphs and table cells, in reading order."""
+    """Yield every run in body, tables, and section headers/footers, in order.
+
+    Body text comes first so the UI preview leads with what the user expects;
+    header/footer runs are appended after.
+    """
     def runs_in_paragraphs(paragraphs):
         for p in paragraphs:
             for r in p.runs:
                 yield r
             yield None  # paragraph break marker
 
+    def runs_in_tables(tables):
+        for table in tables:
+            for row in table.rows:
+                for cell in row.cells:
+                    yield from runs_in_paragraphs(cell.paragraphs)
+
     yield from runs_in_paragraphs(doc.paragraphs)
-    for table in doc.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                yield from runs_in_paragraphs(cell.paragraphs)
+    yield from runs_in_tables(doc.tables)
+
+    for section in doc.sections:
+        for part in (section.header, section.first_page_header,
+                     section.even_page_header, section.footer,
+                     section.first_page_footer, section.even_page_footer):
+            # A linked part exposes the PREVIOUS section's run objects;
+            # yielding the same run twice would corrupt the offset map.
+            if part.is_linked_to_previous:
+                continue
+            yield from runs_in_paragraphs(part.paragraphs)
+            yield from runs_in_tables(part.tables)
 
 
 def _build_run_map(doc):
@@ -101,6 +124,12 @@ def reassemble(state: "DocxState", edits: List[Tuple[int, int, str]]) -> bytes:
         candidate = "".join(new_text)
         if candidate != run_text:
             run.text = candidate
+
+    # Identity metadata leaks past text redaction — blank it on output.
+    cp = state.doc.core_properties
+    cp.author = ""
+    cp.last_modified_by = ""
+    cp.comments = ""
 
     buf = io.BytesIO()
     state.doc.save(buf)

@@ -19,6 +19,7 @@ Run:  uvicorn app.main:app --reload
 from __future__ import annotations
 
 import datetime
+import logging
 import time
 import uuid
 from pathlib import Path
@@ -35,6 +36,7 @@ from .core.transform import cluster, replacement_for, fake_value
 from .adapters import txt, docx_adapter, pdf_adapter
 
 app = FastAPI(title="Scrub", version="1.0")
+logger = logging.getLogger("scrub")
 
 # Frontend runs same-origin in production; allow localhost dev server too.
 app.add_middleware(
@@ -42,7 +44,7 @@ app.add_middleware(
     allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition", "X-Scrub-Saved-Path"],
+    expose_headers=["Content-Disposition", "X-Scrub-Saved-Path", "X-Scrub-Unresolved"],
 )
 
 # ---- In-memory session store (no disk, no DB) ------------------------------
@@ -178,6 +180,7 @@ async def transform(req: TransformRequest):
         policies.append(pol)
 
     # Reassemble per format.
+    unresolved: List[dict] = []
     if kind == "txt":
         out_bytes = txt.reassemble(text, edits)
         media = "text/plain"
@@ -187,9 +190,17 @@ async def transform(req: TransformRequest):
         media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         ext = ".docx"
     else:
-        out_bytes = pdf_adapter.reassemble(sess["state"], edits, policies)
+        out_bytes, unresolved = pdf_adapter.reassemble(sess["state"], edits, policies)
         media = "application/pdf"
         ext = ".pdf"
+
+    if unresolved:
+        logger.warning(
+            "transform %s: %d edit(s) could not be located in the PDF layout "
+            "and were NOT redacted: %s",
+            sess["filename"], len(unresolved),
+            "; ".join(f"page {u['page']}: {u['text']!r}" for u in unresolved),
+        )
 
     base = Path(sess["filename"]).stem
 
@@ -203,6 +214,9 @@ async def transform(req: TransformRequest):
         "Content-Disposition": f'attachment; filename="{base}_scrubbed{ext}"',
         "X-Scrub-Saved-Path": str(saved_path),
     }
+    if unresolved:
+        # Count only — header values must not carry the sensitive text itself.
+        headers["X-Scrub-Unresolved"] = str(len(unresolved))
     return Response(content=out_bytes, media_type=media, headers=headers)
 
 

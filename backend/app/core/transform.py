@@ -15,6 +15,7 @@ transform:  per cluster, apply a policy (keep / redact / fake). Fake values are
 """
 from __future__ import annotations
 
+import re
 from typing import Dict, List
 
 from faker import Faker
@@ -33,7 +34,9 @@ def cluster(findings: List[Finding]) -> List[Finding]:
     order = sorted(findings, key=lambda f: -(f.end - f.start))
 
     for f in order:
-        norm = f.text.lower().strip()
+        # Collapse whitespace so a line-wrapped "John\nSmith" (from the sweep)
+        # joins the "John Smith" cluster and gets the same fake value.
+        norm = re.sub(r"\s+", " ", f.text.lower().strip())
 
         if f.type == "PERSON":
             parts = norm.split()
