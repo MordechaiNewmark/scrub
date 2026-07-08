@@ -117,3 +117,20 @@ def replacement_for(f: Finding, policy: str) -> str:
     if policy == "label":
         return ENTITY_TAG.get(f.type, "(redacted)")
     return f.text
+
+
+def resolve_edit_overlaps(entries):
+    """
+    Given (start, end, replacement, policy) tuples, drop overlaps so the
+    format adapters never receive corrupting, overlapping edits. Earliest
+    start wins; on a tie the longer span wins. Defensive: the frontend already
+    prevents overlaps, but the backend must not trust that.
+    """
+    entries = sorted(entries, key=lambda e: (e[0], -(e[1] - e[0])))
+    out = []
+    last_end = -1
+    for e in entries:
+        if e[0] >= last_end:
+            out.append(e)
+            last_end = e[1]
+    return out
