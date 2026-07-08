@@ -32,7 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .core.detect import detect, ENTITY_META, ENTITY_TAG, entity_type_catalog
-from .core.transform import cluster, replacement_for, fake_value
+from .core.transform import cluster, replacement_for, fake_value, build_edits
 from .adapters import txt, docx_adapter, pdf_adapter
 
 app = FastAPI(title="Scrub", version="1.0")
@@ -151,10 +151,20 @@ def _counts_by_type(findings) -> List[dict]:
 
 
 # ---- /transform ------------------------------------------------------------
+class ManualItem(BaseModel):
+    id: int
+    start: int
+    end: int
+    text: str
+    type: str = "OTHER"                  # ENTITY_META key, or OTHER
+    policy: str = "redact"               # fake | redact | label | keep
+
+
 class TransformRequest(BaseModel):
     session_id: str
     global_policy: str = "fake"          # fake | redact | keep
     overrides: Dict[int, str] = {}       # cluster_id -> policy
+    manual: List[ManualItem] = []        # user-selected spans missed by detection
 
 
 @app.post("/transform")
@@ -167,18 +177,14 @@ async def transform(req: TransformRequest):
     text = sess["text"]
     kind = sess["kind"]
 
-    def policy_for(cid: int) -> str:
-        return req.overrides.get(cid, req.global_policy)
-
-    # Build edits = (start, end, replacement) for everything not 'keep'.
-    edits = []
-    policies = []
-    for f in findings:
-        pol = policy_for(f.cluster_id)
-        if pol == "keep":
-            continue
-        edits.append((f.start, f.end, replacement_for(f, pol)))
-        policies.append(pol)
+    # Detected findings + manual items -> resolved (start, end, replacement,
+    # policy) entries, overlaps dropped so adapters get clean edits.
+    entries = build_edits(
+        findings, req.global_policy, req.overrides,
+        [m.model_dump() for m in req.manual],
+    )
+    edits = [(s, e, r) for (s, e, r, _p) in entries]
+    policies = [p for (_s, _e, _r, p) in entries]
 
     # Reassemble per format.
     unresolved: List[dict] = []
