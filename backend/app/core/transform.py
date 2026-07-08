@@ -156,3 +156,26 @@ def build_manual_finding(item) -> Finding:
         score=1.0,
         cluster_id=_MANUAL_CLUSTER_BASE + int(item["id"]),
     )
+
+
+def build_edits(findings, global_policy, overrides, manual):
+    """
+    Assemble resolved (start, end, replacement, policy) entries for both
+    detected findings and manual redaction items. Overrides map cluster_id ->
+    policy; anything not overridden uses global_policy. 'keep' is skipped.
+    """
+    entries = []
+    for f in findings:
+        pol = overrides.get(f.cluster_id, global_policy)
+        if pol == "keep":
+            continue
+        entries.append((f.start, f.end, replacement_for(f, pol), pol))
+
+    for item in manual:
+        pol = item.get("policy", "redact")
+        if pol == "keep":
+            continue
+        mf = build_manual_finding(item)
+        entries.append((mf.start, mf.end, replacement_for(mf, pol), pol))
+
+    return resolve_edit_overlaps(entries)
