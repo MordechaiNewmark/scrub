@@ -298,3 +298,15 @@ def _sweep_known_values(text: str, findings: List[Finding]) -> List[Finding]:
     # shorter original (e.g. swept "John Smith" over a bare "Smith") or
     # when two swept values overlap each other.
     return _resolve_overlaps(findings + candidates)
+
+
+def entity_type_catalog():
+    """Type catalog for the UI: detected types + a generic OTHER bucket."""
+    cat = [
+        {"type": t, "label": m["label"], "color": m["color"],
+         "tag": ENTITY_TAG.get(t, "(redacted)")}
+        for t, m in ENTITY_META.items()
+    ]
+    cat.append({"type": "OTHER", "label": "Other",
+                "color": "#6b6b6b", "tag": "(redacted)"})
+    return cat

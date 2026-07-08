@@ -31,7 +31,7 @@ from fastapi.responses import Response, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .core.detect import detect, ENTITY_META, ENTITY_TAG
+from .core.detect import detect, ENTITY_META, ENTITY_TAG, entity_type_catalog
 from .core.transform import cluster, replacement_for, fake_value
 from .adapters import txt, docx_adapter, pdf_adapter
 
@@ -139,6 +139,7 @@ async def analyze(file: UploadFile = File(...)):
         "findings": [f.to_dict() for f in findings],
         "clusters": sorted(clusters.values(), key=lambda c: c["type"]),
         "report": report,
+        "types": entity_type_catalog(),
     }
 
 
