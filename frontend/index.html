@@ -62,7 +62,12 @@ function App(){
   const [openGroups,setOpenGroups]=useState({});
   const [outputs,setOutputs]=useState([]);
   const [pasted,setPasted]=useState("");
+  const [manual,setManual]=useState([]);     // {id,start,end,text,type,policy}
+  const [sel,setSel]=useState(null);          // active selection popup (Task 7)
+  const [selType,setSelType]=useState("OTHER");
   const fileInput=useRef(null);
+  const manualId=useRef(1);
+  const previewRef=useRef(null);
 
   const goHome=()=>{setStage("upload");setData(null);setErr("");setPasted("");};
 
@@ -94,7 +99,7 @@ function App(){
         throw new Error(j.detail||`Server error (${res.status})`);
       }
       const j=await res.json();
-      setData(j); setOverrides({}); setGlobalPolicy("fake"); setSavedPath(""); setUnresolved(0); setOpenGroups({}); setStage("review");
+      setData(j); setOverrides({}); setGlobalPolicy("fake"); setSavedPath(""); setUnresolved(0); setOpenGroups({}); setManual([]); setSel(null); setStage("review");
       refreshOutputs();
     }catch(e){
       setErr(e.message||"Could not reach the local server. Is it running?");
@@ -107,7 +112,7 @@ function App(){
     try{
       const res=await fetch(`${API}/transform`,{
         method:"POST",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({session_id:data.session_id,global_policy:globalPolicy,overrides}),
+        body:JSON.stringify({session_id:data.session_id,global_policy:globalPolicy,overrides,manual}),
       });
       if(!res.ok){const j=await res.json().catch(()=>({}));throw new Error(j.detail||"Transform failed");}
       const blob=await res.blob();
@@ -124,30 +129,51 @@ function App(){
     setBusy(false);
   }
 
-  // Build highlighted preview from text + findings + current policies
+  // Build highlighted preview from text + detected findings + manual items.
+  // Every span carries data-s/data-e (its char range in the normalized text);
+  // plain-text runs also carry data-plain so selection can map back to offsets.
   const preview=useMemo(()=>{
     if(!data) return null;
-    const {text,findings,clusters}=data;
+    const {text,findings,clusters,types}=data;
     const cmap={}; clusters.forEach(c=>cmap[c.cluster_id]=c);
+    const tmap={}; (types||[]).forEach(t=>tmap[t.type]=t);
+    const items=[
+      ...findings.map((f,i)=>({kind:"finding",obj:f,key:"f"+i})),
+      ...manual.map((m)=>({kind:"manual",obj:m,key:"m"+m.id})),
+    ].sort((a,b)=>a.obj.start-b.obj.start);
     const out=[]; let cursor=0;
-    findings.forEach((f,i)=>{
-      if(f.start>cursor) out.push(<span key={"t"+i}>{text.slice(cursor,f.start)}</span>);
-      const pol=policyFor(f.cluster_id); const c=cmap[f.cluster_id];
-      let content,style;
-      if(pol==="redact"){content="█".repeat(Math.max(4,f.text.length));
-        style={background:"#1a1a1a",color:"#1a1a1a",borderRadius:3,padding:"0 2px"};}
-      else if(pol==="fake"){content=c.fake_preview;
-        style={background:f.color+"22",color:f.color,borderBottom:`2px solid ${f.color}`,borderRadius:2,padding:"0 1px"};}
-      else if(pol==="label"){content=c.tag;
-        style={background:f.color+"18",color:f.color,fontStyle:"italic",
-          border:`1px dashed ${f.color}66`,borderRadius:3,padding:"0 4px"};}
-      else{content=f.text; style={background:f.color+"12",borderBottom:`1px dotted ${f.color}88`,borderRadius:2};}
-      out.push(<span key={"s"+i} style={style} title={`${f.label} · ${Math.round(f.score*100)}% confident → ${pol}`}>{content}</span>);
-      cursor=f.end;
+    items.forEach((it)=>{
+      const o=it.obj;
+      if(o.start>cursor) out.push(<span key={"t"+it.key} data-s={cursor} data-e={o.start} data-plain="1">{text.slice(cursor,o.start)}</span>);
+      let content,style,titleTxt;
+      if(it.kind==="finding"){
+        const pol=policyFor(o.cluster_id); const c=cmap[o.cluster_id];
+        if(pol==="redact"){content="█".repeat(Math.max(4,o.text.length));
+          style={background:"#1a1a1a",color:"#1a1a1a",borderRadius:3,padding:"0 2px"};}
+        else if(pol==="fake"){content=c.fake_preview;
+          style={background:o.color+"22",color:o.color,borderBottom:`2px solid ${o.color}`,borderRadius:2,padding:"0 1px"};}
+        else if(pol==="label"){content=c.tag;
+          style={background:o.color+"18",color:o.color,fontStyle:"italic",border:`1px dashed ${o.color}66`,borderRadius:3,padding:"0 4px"};}
+        else{content=o.text; style={background:o.color+"12",borderBottom:`1px dotted ${o.color}88`,borderRadius:2};}
+        titleTxt=`${o.label} · ${Math.round(o.score*100)}% confident → ${pol}`;
+      } else {
+        const t=tmap[o.type]||{color:"#6b6b6b",label:"Other",tag:"(redacted)"};
+        const pol=o.policy;
+        if(pol==="redact"){content="█".repeat(Math.max(4,o.text.length));
+          style={background:"#1a1a1a",color:"#1a1a1a",borderRadius:3,padding:"0 2px"};}
+        else if(pol==="fake"){content=`‹fake ${t.label.toLowerCase()}›`;
+          style={background:t.color+"22",color:t.color,borderBottom:`2px solid ${t.color}`,borderRadius:2,padding:"0 1px",fontStyle:"italic"};}
+        else if(pol==="label"){content=t.tag;
+          style={background:t.color+"18",color:t.color,fontStyle:"italic",border:`1px dashed ${t.color}66`,borderRadius:3,padding:"0 4px"};}
+        else{content=o.text; style={background:t.color+"12",borderBottom:`1px dotted ${t.color}88`,borderRadius:2};}
+        titleTxt=`Manual (${t.label}) → ${pol}`;
+      }
+      out.push(<span key={"s"+it.key} data-s={o.start} data-e={o.end} style={style} title={titleTxt}>{content}</span>);
+      cursor=o.end;
     });
-    if(cursor<text.length) out.push(<span key="te">{text.slice(cursor)}</span>);
+    if(cursor<text.length) out.push(<span key="te" data-s={cursor} data-e={text.length} data-plain="1">{text.slice(cursor)}</span>);
     return out;
-  },[data,overrides,globalPolicy]);
+  },[data,overrides,globalPolicy,manual]);
 
   // ---- UPLOAD ----
   if(stage==="upload") return (
@@ -248,7 +274,7 @@ function App(){
           <div className="mono" style={{fontSize:13,color:"var(--muted)",marginBottom:16}}>
             {report.filename} · {report.total_findings} item{report.total_findings!==1?"s":""} found · {report.unique_entities} unique
           </div>
-          <div style={{background:"#fff",border:"1px solid #e0d9c8",borderRadius:8,padding:"42px 50px",
+          <div ref={previewRef} data-preview="1" style={{background:"#fff",border:"1px solid #e0d9c8",borderRadius:8,padding:"42px 50px",
             fontSize:15.5,lineHeight:1.95,whiteSpace:"pre-wrap",boxShadow:"0 1px 4px rgba(0,0,0,.04)"}}>
             {preview}
           </div>
@@ -256,8 +282,8 @@ function App(){
 
         <div style={{width:374,borderLeft:"1px solid var(--line)",background:"var(--card)",
           overflow:"auto",padding:24,display:"flex",flexDirection:"column"}}>
-          <button className="btn" onClick={download} disabled={busy||report.total_findings===0}
-            style={{flexShrink:0,background:(busy||report.total_findings===0)?"#c4bba5":"var(--teal)",
+          <button className="btn" onClick={download} disabled={busy||(report.total_findings===0&&manual.length===0)}
+            style={{flexShrink:0,background:(busy||(report.total_findings===0&&manual.length===0))?"#c4bba5":"var(--teal)",
               color:"#fff",padding:"14px",borderRadius:7,fontSize:15,fontWeight:600,letterSpacing:.3,
               marginBottom:savedPath?6:18}}>
             {busy?"Preparing…":"Download cleaned document"}
