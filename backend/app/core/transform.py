@@ -20,7 +20,7 @@ from typing import Dict, List
 
 from faker import Faker
 
-from .detect import Finding, ENTITY_TAG
+from .detect import Finding, ENTITY_TAG, ENTITY_META
 
 
 def cluster(findings: List[Finding]) -> List[Finding]:
@@ -134,3 +134,25 @@ def resolve_edit_overlaps(entries):
             out.append(e)
             last_end = e[1]
     return out
+
+
+# Manual items get cluster ids in a reserved high range so their Faker seeds
+# never collide with detected clusters (which count up from 0).
+_MANUAL_CLUSTER_BASE = 1_000_000
+_OTHER_META = {"label": "Other", "color": "#6b6b6b"}
+
+
+def build_manual_finding(item) -> Finding:
+    """Convert a manual-redaction dict from the transform request into a Finding."""
+    etype = item.get("type") or "OTHER"
+    meta = ENTITY_META.get(etype, _OTHER_META)
+    return Finding(
+        type=etype,
+        label=meta["label"],
+        color=meta["color"],
+        start=int(item["start"]),
+        end=int(item["end"]),
+        text=item["text"],
+        score=1.0,
+        cluster_id=_MANUAL_CLUSTER_BASE + int(item["id"]),
+    )
