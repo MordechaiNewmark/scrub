@@ -19,6 +19,7 @@ Run:  uvicorn app.main:app --reload
 from __future__ import annotations
 
 import datetime
+import logging
 import time
 import uuid
 from pathlib import Path
@@ -30,11 +31,12 @@ from fastapi.responses import Response, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .core.detect import detect, ENTITY_META, ENTITY_TAG
-from .core.transform import cluster, replacement_for, fake_value
+from .core.detect import detect, ENTITY_META, ENTITY_TAG, entity_type_catalog
+from .core.transform import cluster, replacement_for, fake_value, build_edits
 from .adapters import txt, docx_adapter, pdf_adapter
 
 app = FastAPI(title="Scrub", version="1.0")
+logger = logging.getLogger("scrub")
 
 # Frontend runs same-origin in production; allow localhost dev server too.
 app.add_middleware(
@@ -42,7 +44,7 @@ app.add_middleware(
     allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition", "X-Scrub-Saved-Path"],
+    expose_headers=["Content-Disposition", "X-Scrub-Saved-Path", "X-Scrub-Unresolved"],
 )
 
 # ---- In-memory session store (no disk, no DB) ------------------------------
@@ -137,6 +139,7 @@ async def analyze(file: UploadFile = File(...)):
         "findings": [f.to_dict() for f in findings],
         "clusters": sorted(clusters.values(), key=lambda c: c["type"]),
         "report": report,
+        "types": entity_type_catalog(),
     }
 
 
@@ -148,10 +151,20 @@ def _counts_by_type(findings) -> List[dict]:
 
 
 # ---- /transform ------------------------------------------------------------
+class ManualItem(BaseModel):
+    id: int
+    start: int
+    end: int
+    text: str
+    type: str = "OTHER"                  # ENTITY_META key, or OTHER
+    policy: str = "redact"               # fake | redact | label | keep
+
+
 class TransformRequest(BaseModel):
     session_id: str
     global_policy: str = "fake"          # fake | redact | keep
     overrides: Dict[int, str] = {}       # cluster_id -> policy
+    manual: List[ManualItem] = []        # user-selected spans missed by detection
 
 
 @app.post("/transform")
@@ -164,20 +177,17 @@ async def transform(req: TransformRequest):
     text = sess["text"]
     kind = sess["kind"]
 
-    def policy_for(cid: int) -> str:
-        return req.overrides.get(cid, req.global_policy)
-
-    # Build edits = (start, end, replacement) for everything not 'keep'.
-    edits = []
-    policies = []
-    for f in findings:
-        pol = policy_for(f.cluster_id)
-        if pol == "keep":
-            continue
-        edits.append((f.start, f.end, replacement_for(f, pol)))
-        policies.append(pol)
+    # Detected findings + manual items -> resolved (start, end, replacement,
+    # policy) entries, overlaps dropped so adapters get clean edits.
+    entries = build_edits(
+        findings, req.global_policy, req.overrides,
+        [m.model_dump() for m in req.manual],
+    )
+    edits = [(s, e, r) for (s, e, r, _p) in entries]
+    policies = [p for (_s, _e, _r, p) in entries]
 
     # Reassemble per format.
+    unresolved: List[dict] = []
     if kind == "txt":
         out_bytes = txt.reassemble(text, edits)
         media = "text/plain"
@@ -187,9 +197,17 @@ async def transform(req: TransformRequest):
         media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         ext = ".docx"
     else:
-        out_bytes = pdf_adapter.reassemble(sess["state"], edits, policies)
+        out_bytes, unresolved = pdf_adapter.reassemble(sess["state"], edits, policies)
         media = "application/pdf"
         ext = ".pdf"
+
+    if unresolved:
+        logger.warning(
+            "transform %s: %d edit(s) could not be located in the PDF layout "
+            "and were NOT redacted: %s",
+            sess["filename"], len(unresolved),
+            "; ".join(f"page {u['page']}: {u['text']!r}" for u in unresolved),
+        )
 
     base = Path(sess["filename"]).stem
 
@@ -203,6 +221,9 @@ async def transform(req: TransformRequest):
         "Content-Disposition": f'attachment; filename="{base}_scrubbed{ext}"',
         "X-Scrub-Saved-Path": str(saved_path),
     }
+    if unresolved:
+        # Count only — header values must not carry the sensitive text itself.
+        headers["X-Scrub-Unresolved"] = str(len(unresolved))
     return Response(content=out_bytes, media_type=media, headers=headers)
 
 

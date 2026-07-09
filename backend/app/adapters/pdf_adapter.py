@@ -29,6 +29,7 @@ A scanned PDF will yield little/no extractable text and the API flags that.
 from __future__ import annotations
 
 import io
+import re
 from typing import List, Tuple
 
 import fitz  # PyMuPDF
@@ -61,12 +62,49 @@ def extract(raw_bytes: bytes) -> Tuple[str, "PdfState"]:
     return state.text, state
 
 
+def _locate(page, needle: str) -> List[fitz.Rect]:
+    """
+    Find rects covering `needle` on the page, escalating through fallbacks:
+
+      1. the needle as extracted (matches single-line text)
+      2. whitespace-collapsed needle (extraction artifacts)
+      3. per-line fragments (text wrapped across lines in the layout) —
+         this redacts every occurrence of each fragment on the page, which
+         can over-redact identical fragments elsewhere; for a redaction
+         tool that's the right trade (a leak is worse than an extra box).
+
+    Returns [] only when the text genuinely can't be located — the caller
+    must report that, never swallow it.
+    """
+    rects = page.search_for(needle, quads=False)
+    if rects:
+        return rects
+
+    collapsed = re.sub(r"\s+", " ", needle)
+    if collapsed != needle:
+        rects = page.search_for(collapsed, quads=False)
+        if rects:
+            return rects
+
+    fragments = [frag.strip() for frag in needle.splitlines() if len(frag.strip()) >= 3]
+    if len(fragments) >= 2:
+        per_fragment = [page.search_for(frag, quads=False) for frag in fragments]
+        if all(per_fragment):
+            return [r for rs in per_fragment for r in rs]
+
+    return []
+
+
 def reassemble(state: "PdfState", edits: List[Tuple[int, int, str]],
-               policies: List[str]) -> bytes:
+               policies: List[str]) -> Tuple[bytes, List[dict]]:
     """
     edits: (start, end, replacement) on the flat text.
     policies: parallel list giving 'redact' or 'fake' for each edit
               (so we know whether to reinsert a fake string after removal).
+
+    Returns (pdf_bytes, unresolved) where unresolved lists edits whose text
+    could not be located on the page and therefore was NOT redacted. The
+    caller must surface these to the user — a silently skipped edit is a leak.
     """
     doc = state.doc
 
@@ -75,6 +113,7 @@ def reassemble(state: "PdfState", edits: List[Tuple[int, int, str]],
     # We search by the original substring text because PyMuPDF gives us rects
     # for a string occurrence on a page.
     reinsert = {}  # pno -> list of (rect, fake_text, fontsize)
+    unresolved: List[dict] = []
 
     for (start, end, repl), policy in zip(edits, policies):
         if start >= len(state.char_to_page):
@@ -86,8 +125,9 @@ def reassemble(state: "PdfState", edits: List[Tuple[int, int, str]],
         if not needle:
             continue
 
-        rects = page.search_for(needle, quads=False)
+        rects = _locate(page, needle)
         if not rects:
+            unresolved.append({"text": original, "page": pno + 1})
             continue
         for rect in rects:
             page.add_redact_annot(rect, fill=(0, 0, 0) if policy == "redact" else (1, 1, 1))
@@ -110,6 +150,11 @@ def reassemble(state: "PdfState", edits: List[Tuple[int, int, str]],
                 color=(0, 0, 0), align=0,
             )
 
+    # Identity metadata leaks past text redaction — blank the Info author and
+    # drop XMP metadata (which can carry the author independently).
+    doc.set_metadata({**(doc.metadata or {}), "author": ""})
+    doc.del_xml_metadata()
+
     buf = io.BytesIO()
     doc.save(buf, garbage=4, deflate=True)  # garbage=4 scrubs removed objects
-    return buf.getvalue()
+    return buf.getvalue(), unresolved

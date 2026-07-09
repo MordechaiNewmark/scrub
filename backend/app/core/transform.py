@@ -15,11 +15,12 @@ transform:  per cluster, apply a policy (keep / redact / fake). Fake values are
 """
 from __future__ import annotations
 
+import re
 from typing import Dict, List
 
 from faker import Faker
 
-from .detect import Finding, ENTITY_TAG
+from .detect import Finding, ENTITY_TAG, ENTITY_META
 
 
 def cluster(findings: List[Finding]) -> List[Finding]:
@@ -33,7 +34,9 @@ def cluster(findings: List[Finding]) -> List[Finding]:
     order = sorted(findings, key=lambda f: -(f.end - f.start))
 
     for f in order:
-        norm = f.text.lower().strip()
+        # Collapse whitespace so a line-wrapped "John\nSmith" (from the sweep)
+        # joins the "John Smith" cluster and gets the same fake value.
+        norm = re.sub(r"\s+", " ", f.text.lower().strip())
 
         if f.type == "PERSON":
             parts = norm.split()
@@ -114,3 +117,65 @@ def replacement_for(f: Finding, policy: str) -> str:
     if policy == "label":
         return ENTITY_TAG.get(f.type, "(redacted)")
     return f.text
+
+
+def resolve_edit_overlaps(entries):
+    """
+    Given (start, end, replacement, policy) tuples, drop overlaps so the
+    format adapters never receive corrupting, overlapping edits. Earliest
+    start wins; on a tie the longer span wins. Defensive: the frontend already
+    prevents overlaps, but the backend must not trust that.
+    """
+    entries = sorted(entries, key=lambda e: (e[0], -(e[1] - e[0])))
+    out = []
+    last_end = -1
+    for e in entries:
+        if e[0] >= last_end:
+            out.append(e)
+            last_end = e[1]
+    return out
+
+
+# Manual items get cluster ids in a reserved high range so their Faker seeds
+# never collide with detected clusters (which count up from 0).
+_MANUAL_CLUSTER_BASE = 1_000_000
+_OTHER_META = {"label": "Other", "color": "#6b6b6b"}
+
+
+def build_manual_finding(item) -> Finding:
+    """Convert a manual-redaction dict from the transform request into a Finding."""
+    etype = item.get("type") or "OTHER"
+    meta = ENTITY_META.get(etype, _OTHER_META)
+    return Finding(
+        type=etype,
+        label=meta["label"],
+        color=meta["color"],
+        start=int(item["start"]),
+        end=int(item["end"]),
+        text=item["text"],
+        score=1.0,
+        cluster_id=_MANUAL_CLUSTER_BASE + int(item["id"]),
+    )
+
+
+def build_edits(findings, global_policy, overrides, manual):
+    """
+    Assemble resolved (start, end, replacement, policy) entries for both
+    detected findings and manual redaction items. Overrides map cluster_id ->
+    policy; anything not overridden uses global_policy. 'keep' is skipped.
+    """
+    entries = []
+    for f in findings:
+        pol = overrides.get(f.cluster_id, global_policy)
+        if pol == "keep":
+            continue
+        entries.append((f.start, f.end, replacement_for(f, pol), pol))
+
+    for item in manual:
+        pol = item.get("policy", "redact")
+        if pol == "keep":
+            continue
+        mf = build_manual_finding(item)
+        entries.append((mf.start, mf.end, replacement_for(mf, pol), pol))
+
+    return resolve_edit_overlaps(entries)
